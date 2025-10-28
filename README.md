@@ -7,5 +7,5 @@ Python >= 3.10
 ```bash
 python -m venv .venv
 ./.venv/Scripts/activate
-pip install -r requirement.txt
+pip install -r requirements.txt
 ```
