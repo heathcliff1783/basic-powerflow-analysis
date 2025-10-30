@@ -15,4 +15,10 @@ if __name__ == '__main__':
     
     print('\nRunning Newton-Raphson')
     res = pf.newton_raphson()
+    print_powerflow_results(res, pf)   
+
+    print('\nRunning Gauss-Seidel')
+    res = pf.gauss_seidel()
     print_powerflow_results(res, pf)
+    
+    

@@ -18,7 +18,6 @@ class PowerFlowAlgorithms:
     `powerflow_copy.CDFParser` output (lists of Bus and Branch). If not,
     a best-effort fallback is used.
     """
-
     def __init__(self, bus_data: List[Any], line_data: List[Any], generation_data=None, load_data=None):
         self.bus_data = bus_data
         self.line_data = line_data
@@ -70,9 +69,12 @@ class PowerFlowAlgorithms:
             except Exception:
                 V[i] = 1.0 + 0j
             # net specified injections (generation - load)
+            # Convert real/reactive power to per-unit using system base MVA.
+            # Default base is 100 MVA if not provided on the PowerFlowAlgorithms instance.
+            base_mva = getattr(self, 'base_mva', 100.0)
             try:
-                P_spec[i] = float(b.Pg) - float(b.Pd)
-                Q_spec[i] = float(b.Qg) - float(b.Qd)
+                P_spec[i] = (float(b.Pg) - float(b.Pd)) / base_mva
+                Q_spec[i] = (float(b.Qg) - float(b.Qd)) / base_mva
             except Exception:
                 P_spec[i] = 0.0
                 Q_spec[i] = 0.0
@@ -85,10 +87,16 @@ class PowerFlowAlgorithms:
             else:
                 pq_idx.append(i)
 
+        # If a previous solution is available (e.g. from Gauss-Seidel), use it as an initial guess
+        if hasattr(self, '_last_V') and len(getattr(self, '_last_V')) == n:
+            try:
+                V = self._last_V.copy()
+            except Exception:
+                V = np.array(self._last_V, dtype=complex)
+
         return V, P_spec, Q_spec, pv_idx, pq_idx, slack_idx
 
-    def gauss_seidel(self, tol: float = 1e-6, max_iter: int = 500) -> Dict[str, Any]:
-        """Basic Gauss-Seidel solver. Returns result dict (voltages, iterations, converged)."""
+    def gauss_seidel(self, tol: float = 1e-8, max_iter: int = 500) -> Dict[str, Any]:
         Y = self.calculate_admittance_matrix()
         V, P_spec, Q_spec, pv_idx, pq_idx, slack_idx = self._prepare_vectors()
         n = len(V)
@@ -102,17 +110,24 @@ class PowerFlowAlgorithms:
             for i in range(n):
                 if i == slack_idx:
                     continue
-                # compute net sum Y_ij V_j
+                # compute net sum Y_ij V_j excluding i
                 sum_yv = Y[i, :].dot(V) - Y[i, i] * V[i]
                 S_spec = P_spec[i] + 1j * Q_spec[i]
-                # update V_i
+                # guard against zero voltage magnitude
+                if abs(V[i]) < 1e-12:
+                    V[i] = 1.0 + 0j
+                # update V_i using GS formula
                 V_new = (np.conj(S_spec) / np.conj(V[i]) - sum_yv) / Y_diag[i]
-                # if PV bus, keep magnitude
+                # if PV bus, preserve magnitude
                 if i in pv_idx:
                     Vm = np.abs(V[i])
-                    V_new = Vm * V_new / np.abs(V_new)
+                    if abs(V_new) == 0:
+                        V_new = Vm + 0j
+                    else:
+                        V_new = Vm * V_new / np.abs(V_new)
                 delta = abs(V_new - V[i])
-                max_delta = max(max_delta, delta)
+                if delta > max_delta:
+                    max_delta = delta
                 V[i] = V_new
 
             if max_delta < tol:
@@ -124,12 +139,17 @@ class PowerFlowAlgorithms:
             'iterations': it,
             'converged': converged,
         }
-        # compute injections and flows
+        # store last solution for use as an initial guess in subsequent runs
+        try:
+            self._last_V = V.copy()
+        except Exception:
+            self._last_V = np.array(V, dtype=complex)
+
         results.update(self._post_process(V))
         return results
-
-    def newton_raphson(self, tol: float = 1e-8, max_iter: int = 20) -> Dict[str, Any]:
-        """Newton-Raphson power flow (polar formulation)."""
+    
+    def newton_raphson(self, tol: float = 1e-8, max_iter: int = 500) -> Dict[str, Any]:
+        
         Y = self.calculate_admittance_matrix()
         V, P_spec, Q_spec, pv_idx, pq_idx, slack_idx = self._prepare_vectors()
         n = len(V)
@@ -267,122 +287,14 @@ class PowerFlowAlgorithms:
             converged = False
 
         results = {'V': V, 'iterations': it, 'converged': bool(np.max(np.abs(mis)) < tol)}
+        # store last solution
+        try:
+            self._last_V = V.copy()
+        except Exception:
+            self._last_V = np.array(V, dtype=complex)
         results.update(self._post_process(V))
         return results
 
-    def pq_decoupling(self, tol: float = 1e-6, max_iter: int = 50) -> Dict[str, Any]:
-        """Simple PQ-decoupled solver (approximate)."""
-        Y = self.calculate_admittance_matrix()
-        V, P_spec, Q_spec, pv_idx, pq_idx, slack_idx = self._prepare_vectors()
-        n = len(V)
-
-        B = -np.imag(Y)
-        # remove slack row/col
-        pv_and_non = [i for i in range(n) if i != slack_idx]
-        Bp = B[np.ix_(pv_and_non, pv_and_non)]
-
-        # initial angles and voltages
-        theta = np.angle(V)
-        Vm = np.abs(V)
-
-        converged = False
-        for it in range(1, max_iter + 1):
-            # P mismatch for non-slack
-            P_calc = np.zeros(n)
-            for i in range(n):
-                for j in range(n):
-                    G = Y[i, j].real
-                    B_ = Y[i, j].imag
-                    P_calc[i] += Vm[i] * Vm[j] * (G * np.cos(theta[i] - theta[j]) + B_ * np.sin(theta[i] - theta[j]))
-            dP = P_spec - P_calc
-            dP_ns = dP[pv_and_non]
-
-            # solve for angle corrections (approximate)
-            try:
-                dtheta = np.linalg.solve(Bp, dP_ns)
-            except np.linalg.LinAlgError:
-                dtheta, *_ = np.linalg.lstsq(Bp, dP_ns, rcond=None)
-
-            theta[pv_and_non] += dtheta
-
-            # Q/voltage step (simple Gauss-Seidel like update)
-            V_complex = Vm * np.exp(1j * theta)
-            Vm_old = Vm.copy()
-            for i in pq_idx:
-                S_spec = P_spec[i] + 1j * Q_spec[i]
-                I = Y[i, :].dot(V_complex)
-                S_calc = V_complex[i] * np.conj(I)
-                # adjust magnitude proportionally
-                Vm[i] *= np.sqrt(np.abs((np.abs(S_spec) + 1e-12) / (np.abs(S_calc) + 1e-12)))
-                V_complex[i] = Vm[i] * np.exp(1j * theta[i])
-
-            if np.max(np.abs(Vm - Vm_old)) < tol and np.max(np.abs(dtheta)) < tol:
-                converged = True
-                break
-
-        V_final = Vm * np.exp(1j * theta)
-        results = {'V': V_final, 'iterations': it, 'converged': converged}
-        results.update(self._post_process(V_final))
-        return results
-
-    def fast_decoupling(self, tol: float = 1e-6, max_iter: int = 50) -> Dict[str, Any]:
-        """Fast decoupled power flow using B' and B'' approximations (very basic)."""
-        Y = self.calculate_admittance_matrix()
-        V, P_spec, Q_spec, pv_idx, pq_idx, slack_idx = self._prepare_vectors()
-        n = len(V)
-
-        B = -np.imag(Y)
-        pv_and_non = [i for i in range(n) if i != slack_idx]
-        Bp = B[np.ix_(pv_and_non, pv_and_non)]
-
-        # approximate B'' for Q/V using PQ buses only
-        Bpp = B[np.ix_(pq_idx, pq_idx)] if pq_idx else np.array([[]])
-
-        theta = np.angle(V)
-        Vm = np.abs(V)
-
-        converged = False
-        for it in range(1, max_iter + 1):
-            # P step
-            P_calc = np.zeros(n)
-            for i in range(n):
-                for j in range(n):
-                    G = Y[i, j].real
-                    B_ = Y[i, j].imag
-                    P_calc[i] += Vm[i] * Vm[j] * (G * np.cos(theta[i] - theta[j]) + B_ * np.sin(theta[i] - theta[j]))
-            dP = P_spec - P_calc
-            dP_ns = dP[pv_and_non]
-            try:
-                dtheta = np.linalg.solve(Bp, dP_ns)
-            except np.linalg.LinAlgError:
-                dtheta, *_ = np.linalg.lstsq(Bp, dP_ns, rcond=None)
-            theta[pv_and_non] += dtheta
-
-            # Q/V step
-            if pq_idx:
-                Q_calc = np.zeros(n)
-                for i in range(n):
-                    for j in range(n):
-                        G = Y[i, j].real
-                        B_ = Y[i, j].imag
-                        Q_calc[i] += Vm[i] * Vm[j] * (G * np.sin(theta[i] - theta[j]) - B_ * np.cos(theta[i] - theta[j]))
-                dQ = Q_spec - Q_calc
-                dQ_pq = dQ[pq_idx]
-                try:
-                    dV = np.linalg.solve(Bpp, dQ_pq)
-                except Exception:
-                    dV, *_ = np.linalg.lstsq(Bpp, dQ_pq, rcond=None)
-                for k, i in enumerate(pq_idx):
-                    Vm[i] += dV[k]
-
-            if np.max(np.abs(dtheta)) < tol:
-                converged = True
-                break
-
-        V_final = Vm * np.exp(1j * theta)
-        results = {'V': V_final, 'iterations': it, 'converged': converged}
-        results.update(self._post_process(V_final))
-        return results
 
     def _post_process(self, V: np.ndarray) -> Dict[str, Any]:
         """Compute injections, line flows and system losses from voltage solution.
@@ -494,3 +406,4 @@ def print_powerflow_results(results: Dict[str, Any], network: PowerFlowAlgorithm
 
 
 __all__ = ["PowerFlowAlgorithms", "print_powerflow_results"]
+
