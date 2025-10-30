@@ -439,8 +439,54 @@ class PowerFlowAlgorithms:
         results.update(self._post_process(V))
         return results
 
-    
-    
+    def print_ybus(self, precision: int = 6) -> None:
+        """Print Ybus with per-row bus labels.
+
+        Uses self.Y if present, otherwise calls calculate_admittance_matrix().
+        Each row is printed with the bus number label (from index_map if available,
+        or from self.bus_data order).
+        """
+        # ensure Y is available
+        if self.Y is None:
+            self.calculate_admittance_matrix()
+        Y = self.Y
+        if Y is None:
+            print("Ybus not available.")
+            return
+
+        n = Y.shape[0]
+        # build idx -> bus_number mapping if possible
+        idx_to_bus = {}
+        try:
+            if isinstance(self.index_map, dict):
+                # index_map often maps bus_number -> idx
+                idx_to_bus = {v: k for k, v in self.index_map.items()}
+        except Exception:
+            idx_to_bus = {}
+
+        # fallback to bus_data ordering and Bus.number attribute
+        buses = list(self.bus_data) if hasattr(self, 'bus_data') else []
+        def bus_label_for_idx(i):
+            if i in idx_to_bus:
+                return idx_to_bus[i]
+            try:
+                return getattr(buses[i], 'number', i)
+            except Exception:
+                return i
+
+        fmt_real = f"{{:10.{precision}f}}"
+        fmt_imag = f"{{:+10.{precision}f}}j"
+        for i in range(n):
+            lbl = bus_label_for_idx(i)
+            row = Y[i]
+            elems = [fmt_real.format(val.real) + fmt_imag.format(val.imag) for val in row]
+            # try to print integer label if possible
+            try:
+                lbl_print = int(lbl)
+            except Exception:
+                lbl_print = lbl
+            print(f"{lbl_print:4} | " + " ".join(elems))
+
     def _post_process(self, V: np.ndarray) -> Dict[str, Any]:
         """Compute injections, line flows and system losses from voltage solution.
 

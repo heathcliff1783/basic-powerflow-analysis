@@ -13,6 +13,9 @@ if __name__ == '__main__':
 
     pf = PowerFlowAlgorithms(parser.buses, parser.branches)
     
+    print('Admittance matrix (Ybus):')
+    pf.print_ybus(precision=6)
+
     print('\nRunning Gauss-Seidel')
     res = pf.gauss_seidel()
     print_powerflow_results(res, pf)
@@ -24,4 +27,3 @@ if __name__ == '__main__':
     print('\nRunning Newton-Raphson with Automatic Differentiation')
     res = pf.newton_raphson()
     print_powerflow_results(res, pf)
-    
