@@ -1,14 +1,16 @@
 import numpy as np
 from typing import List, Tuple, Dict, Any
+from pathlib import Path
 
 # Try to reuse the parser / ybus builder in the repo if available
 try:
-    from .powerflow_copy import build_ybus, Bus, Branch
+    from .powerflow_copy import build_ybus, Bus, Branch, CDFParser
 except Exception:
     # If import fails, we still implement algorithms with minimal fallbacks
     build_ybus = None
     Bus = None
     Branch = None
+    CDFParser = None
 
 
 class PowerFlowAlgorithms:
@@ -18,29 +20,63 @@ class PowerFlowAlgorithms:
     `powerflow_copy.CDFParser` output (lists of Bus and Branch). If not,
     a best-effort fallback is used.
     """
-    def __init__(self, bus_data: List[Any], line_data: List[Any], generation_data=None, load_data=None):
+    def __init__(self, bus_data: List[Any], line_data: List[Any] = None, generation_data=None, load_data=None, base_mva: float = 100.0):
+        """Initialize algorithms wrapper.
+
+        bus_data: either parsed bus list (list of Bus dataclass), or a path/filename to a CDF file.
+        line_data: list of Branch objects (optional if bus_data is a CDF path)
+        base_mva: system base for per-unit conversions (default 100 MVA)
+        """
         self.bus_data = bus_data
         self.line_data = line_data
         self.generation_data = generation_data
         self.load_data = load_data
+        self.base_mva = base_mva
         self.Y = None
         self.index_map = None
 
     def calculate_admittance_matrix(self) -> np.ndarray:
-        """Build/adapt admittance matrix. Returns numpy array Y and keeps index_map."""
-        if build_ybus and isinstance(self.bus_data, list) and isinstance(self.line_data, list):
+        """Build/adapt admittance matrix. Returns numpy array Y and keeps index_map.
+
+        Prefer using powerflow_copy.CDFParser and build_ybus. If caller provided a
+        precomputed numpy Y matrix, accept it. Do NOT silently construct a trivial
+        zero Ybus anymore.
+        """
+        # If a CDF file path/string was provided, attempt to parse it (prefer parser from powerflow_copy)
+        try:
+            if isinstance(self.bus_data, (str, Path)) and CDFParser is not None:
+                parser = CDFParser()
+                parser.parse(str(self.bus_data))
+                if parser.buses:
+                    self.bus_data = parser.buses
+                    if parser.branches:
+                        self.line_data = parser.branches
+        except Exception:
+            # parsing failed -> fall through to other logic
+            pass
+
+        # If build_ybus is available and we have bus/line lists, use it
+        if build_ybus and isinstance(self.bus_data, (list, tuple)) and isinstance(self.line_data, (list, tuple)):
             Y_list, idx = build_ybus(self.bus_data, self.line_data)
             Y = np.array(Y_list, dtype=complex)
             self.Y = Y
             self.index_map = idx
             return Y
 
-        # fallback: construct trivial Ybus from line_data if it's an array-like
-        n = len(self.bus_data) if hasattr(self.bus_data, '__len__') else 0
-        Y = np.zeros((n, n), dtype=complex)
-        self.Y = Y
-        self.index_map = {i: i for i in range(n)}
-        return Y
+        # If user provided a precomputed Y numpy array, accept it
+        if isinstance(self.bus_data, np.ndarray) and self.bus_data.ndim == 2 and self.bus_data.shape[0] == self.bus_data.shape[1]:
+            self.Y = self.bus_data
+            n = self.Y.shape[0]
+            # simple identity index map unless the user provided a more detailed mapping elsewhere
+            self.index_map = {i: i for i in range(n)}
+            return self.Y
+
+        # No automatic construction any more — provide a clear error
+        raise RuntimeError(
+            "Cannot construct Ybus: powerflow_copy.build_ybus not available or insufficient bus/line data. "
+            "Either install/provide powerflow_copy (CDFParser & build_ybus), supply both bus_data and line_data "
+            "as lists compatible with build_ybus, or provide a precomputed Y numpy array in bus_data."
+        )
 
     def _prepare_vectors(self) -> Tuple[np.ndarray, np.ndarray, np.ndarray, List[int], List[int], int]:
         """Return V_init, P_spec, Q_spec arrays and lists of PV/PQ/Slack indices.
@@ -295,189 +331,107 @@ class PowerFlowAlgorithms:
         results.update(self._post_process(V))
         return results
 
-    def newton_raphson_ad(self, tol: float = 1e-8, max_iter: int = 500, ad_backend: str = "jax") -> Dict[str, Any]:
-        """Newton-Raphson using Automatic Differentiation (AD) to compute Jacobian. """
+    def newton_raphson_ad(self, tol: float = 1e-8, max_iter: int = 500) -> Dict[str, Any]:
+        """Newton-Raphson using autograd to compute Jacobian. """
+        # 使用 autograd，仅此一种后端（假定已安装）
+        from autograd import jacobian as ag_jacobian
+        import autograd.numpy as anp
+
         Y = self.calculate_admittance_matrix()
         V, P_spec, Q_spec, pv_idx, pq_idx, slack_idx = self._prepare_vectors()
         n = len(V)
 
         non_slack = [i for i in range(n) if i != slack_idx]
-        # state vector x = [angles(non_slack), mags(pq_idx)]
-        def pack_state(angles, mags):
-            return np.concatenate([angles[non_slack], mags[pq_idx]])
+        na = len(non_slack)
+        angle_idx_map = {i: k for k, i in enumerate(non_slack)}
+        mag_idx_map = {i: k for k, i in enumerate(pq_idx)}
 
-        def unpack_state(x):
-            ang = np.angle(V).copy()
-            mag = np.abs(V).copy()
-            na = len(non_slack)
-            ang_vals = x[:na]
-            mag_vals = x[na:]
-            for k, i in enumerate(non_slack):
-                ang[i] = ang_vals[k]
-            for k, i in enumerate(pq_idx):
-                mag[i] = mag_vals[k]
-            return ang, mag
+        # prepare autograd-compatible constants
+        Y_real = anp.array(Y.real)
+        Y_imag = anp.array(Y.imag)
+        P_spec_ag = anp.array(P_spec)
+        Q_spec_ag = anp.array(Q_spec)
+        V_ang0 = anp.array(anp.angle(V))
+        V_mag0 = anp.array(anp.abs(V))
 
-        # mismatch function using numpy (will be wrapped by AD backend as needed)
-        def mismatch_np(x):
-            ang, mag = unpack_state(x)
-            Vx = mag * np.exp(1j * ang)
-            P_calc = np.zeros(n)
-            Q_calc = np.zeros(n)
-            for i in range(n):
-                Vi = Vx[i]
-                for j in range(n):
-                    Vj = Vx[j]
-                    G = Y[i, j].real
-                    B = Y[i, j].imag
-                    adiff = np.angle(Vi) - np.angle(Vj)
-                    P_calc[i] += abs(Vi) * abs(Vj) * (G * np.cos(adiff) + B * np.sin(adiff))
-                    Q_calc[i] += abs(Vi) * abs(Vj) * (G * np.sin(adiff) - B * np.cos(adiff))
-            dP = P_spec - P_calc
-            dQ = Q_spec - Q_calc
-            mis_list = []
-            for i in non_slack:
-                mis_list.append(dP[i])
-            for i in pq_idx:
-                mis_list.append(dQ[i])
-            return np.array(mis_list, dtype=float)
+        # mismatch using autograd.numpy (vectorized)
+        def mismatch_ag(x):
+            # x: [angles(non_slack), mags(pq_idx)]
+            # reconstruct full angle/mag vectors
+            ang = anp.array([ x[angle_idx_map[i]] if i in angle_idx_map else V_ang0[i] for i in range(n) ])
+            mag = anp.array([ x[na + mag_idx_map[i]] if i in mag_idx_map else V_mag0[i] for i in range(n) ])
+            # voltage phasors
+            Vx = mag * anp.exp(1j * ang)
+            # compute P_calc and Q_calc vectorized per bus
+            P_calc = anp.array([
+                anp.sum(mag[i] * mag * (Y_real[i, :] * anp.cos(ang[i] - ang) + Y_imag[i, :] * anp.sin(ang[i] - ang)))
+                for i in range(n)
+            ])
+            Q_calc = anp.array([
+                anp.sum(mag[i] * mag * (Y_real[i, :] * anp.sin(ang[i] - ang) - Y_imag[i, :] * anp.cos(ang[i] - ang)))
+                for i in range(n)
+            ])
+            dP = P_spec_ag - P_calc
+            dQ = Q_spec_ag - Q_calc
+            out_list = [dP[i] for i in non_slack] + [dQ[i] for i in pq_idx]
+            return anp.array(out_list, dtype=float)
 
-        # try jax, then autograd, otherwise finite-difference
-        have_jax = have_autograd = False
-        jac_func = None
-        if ad_backend == "jax":
-            try:
-                import jax
-                import jax.numpy as jnp
-                have_jax = True
-                # need a jax-compatible mismatch
-                def mismatch_jax(x):
-                    n_local = n
-                    ang = jnp.angle(V).copy()
-                    mag = jnp.abs(V).copy()
-                    na = len(non_slack)
-                    ang_vals = x[:na]
-                    mag_vals = x[na:]
-                    ang = ang.at[non_slack].set(ang_vals)
-                    mag = mag.at[pq_idx].set(mag_vals)
-                    Vx = mag * jnp.exp(1j * ang)
-                    P_calc = jnp.zeros(n_local)
-                    Q_calc = jnp.zeros(n_local)
-                    for i in range(n_local):
-                        Vi = Vx[i]
-                        for j in range(n_local):
-                            Vj = Vx[j]
-                            G = jnp.real(Y[i, j])
-                            B = jnp.imag(Y[i, j])
-                            adiff = jnp.angle(Vi) - jnp.angle(Vj)
-                            P_calc = P_calc.at[i].add(jnp.abs(Vi) * jnp.abs(Vj) * (G * jnp.cos(adiff) + B * jnp.sin(adiff)))
-                            Q_calc = Q_calc.at[i].add(jnp.abs(Vi) * jnp.abs(Vj) * (G * jnp.sin(adiff) - B * jnp.cos(adiff)))
-                    dP = jnp.array(P_spec) - P_calc
-                    dQ = jnp.array(Q_spec) - Q_calc
-                    out = []
-                    for i in non_slack:
-                        out.append(dP[i])
-                    for i in pq_idx:
-                        out.append(dQ[i])
-                    return jnp.stack(out)
-                jac_func = jax.jacobian(mismatch_jax)
-            except Exception:
-                have_jax = False
+        # jacobian via autograd
+        jac_func = ag_jacobian(mismatch_ag)
 
-        if jac_func is None and ad_backend == "autograd":
-            try:
-                from autograd import jacobian as ag_jacobian
-                import autograd.numpy as anp
-                have_autograd = True
-                def mismatch_ag(x):
-                    ang = anp.angle(V).copy()
-                    mag = anp.abs(V).copy()
-                    na = len(non_slack)
-                    ang_vals = x[:na]
-                    mag_vals = x[na:]
-                    for k, i in enumerate(non_slack):
-                        ang[i] = ang_vals[k]
-                    for k, i in enumerate(pq_idx):
-                        mag[i] = mag_vals[k]
-                    Vx = mag * anp.exp(1j * ang)
-                    P_calc = anp.zeros(n)
-                    Q_calc = anp.zeros(n)
-                    for i in range(n):
-                        Vi = Vx[i]
-                        for j in range(n):
-                            Vj = Vx[j]
-                            G = anp.real(Y[i, j])
-                            B = anp.imag(Y[i, j])
-                            adiff = anp.angle(Vi) - anp.angle(Vj)
-                            P_calc = P_calc.at[i].set(P_calc[i] + anp.abs(Vi) * anp.abs(Vj) * (G * anp.cos(adiff) + B * anp.sin(adiff)))
-                            Q_calc = Q_calc.at[i].set(Q_calc[i] + anp.abs(Vi) * anp.abs(Vj) * (G * anp.sin(adiff) - B * anp.cos(adiff)))
-                    dP = anp.array(P_spec) - P_calc
-                    dQ = anp.array(Q_spec) - Q_calc
-                    out = []
-                    for i in non_slack:
-                        out.append(dP[i])
-                    for i in pq_idx:
-                        out.append(dQ[i])
-                    return anp.array(out)
-                jac_func = ag_jacobian(mismatch_ag)
-            except Exception:
-                have_autograd = False
-
-        def approx_jacobian(f, x0, eps=1e-6):
-            f0 = f(x0)
-            m = f0.size
-            n_x = x0.size
-            J = np.zeros((m, n_x))
-            for k in range(n_x):
-                xp = x0.copy()
-                xp[k] += eps
-                fp = f(xp)
-                J[:, k] = (fp - f0) / eps
-            return J
-
-        # initial state vector
+        # initial state vector (numpy)
         ang0 = np.angle(V)
         mag0 = np.abs(V)
-        x0 = pack_state(ang0, mag0)
+        x0 = np.concatenate([ang0[non_slack], mag0[pq_idx]])
 
+        # helper to call mismatch and convert types
+        def mismatch_np(x):
+            return np.asarray(mismatch_ag(anp.array(x)), dtype=float)
+
+        # --- 正确记录迭代次数的实现 ---
         converged = False
-        for it in range(1, max_iter + 1):
-            mis = mismatch_np(x0)
-            if np.max(np.abs(mis)) < tol:
-                converged = True
-                break
+        iterations = 0
 
-            # compute Jacobian
-            if have_jax and jac_func is not None:
-                import jax
-                J_ad = jac_func(jax.numpy.array(x0))
-                J = np.asarray(J_ad, dtype=float)
-            elif have_autograd and jac_func is not None:
-                J = np.asarray(jac_func(x0), dtype=float)
-            else:
-                J = approx_jacobian(mismatch_np, x0)
-
-            # solve for dx
-            try:
-                dx = np.linalg.solve(J, mis)
-            except np.linalg.LinAlgError:
-                dx, *_ = np.linalg.lstsq(J, mis, rcond=None)
-
-            # update state
-            na = len(non_slack)
-            for k, i in enumerate(non_slack):
-                ang0[i] = ang0[i] + dx[k]
-            for k, i in enumerate(pq_idx):
-                mag0[i] = mag0[i] + dx[na + k]
-
-            # pack back to x0 and update V for mismatch helper
-            x0 = pack_state(ang0, mag0)
-            for i in range(n):
-                V[i] = mag0[i] * np.exp(1j * ang0[i])
+        # 检查初始残差（若已收敛，iterations = 0）
+        mis = mismatch_np(x0)
+        if np.max(np.abs(mis)) < tol:
+            converged = True
+            iterations = 0
         else:
-            converged = False
+            # 逐次迭代：每完成一次更新后重算残差并记录次数
+            for it in range(1, max_iter + 1):
+                # compute Jacobian (autograd output -> numpy)
+                J_ad = jac_func(anp.array(x0))
+                J = np.asarray(J_ad, dtype=float)
 
-        results = {'V': V, 'iterations': it, 'converged': converged}
+                # solve for dx
+                try:
+                    dx = np.linalg.solve(J, mis)
+                except np.linalg.LinAlgError:
+                    dx, *_ = np.linalg.lstsq(J, mis, rcond=None)
+
+                # apply updates to angle and magnitude arrays
+                for k, i in enumerate(non_slack):
+                    ang0[i] = ang0[i] + dx[k]
+                for k, i in enumerate(pq_idx):
+                    mag0[i] = mag0[i] + dx[na + k]
+
+                # repack state and update V used elsewhere
+                x0 = np.concatenate([ang0[non_slack], mag0[pq_idx]])
+                for i in range(n):
+                    V[i] = mag0[i] * np.exp(1j * ang0[i])
+
+                # 计算新的残差并计数
+                mis = mismatch_np(x0)
+                iterations = it
+                if np.max(np.abs(mis)) < tol:
+                    converged = True
+                    break
+
+            # 若循环结束仍未收敛，iterations 已为最后一次尝试次数
+        # --- end 修复 ---
+
+        results = {'V': V, 'iterations': int(iterations), 'converged': bool(converged)}
         try:
             self._last_V = V.copy()
         except Exception:
@@ -550,7 +504,6 @@ def print_powerflow_results(results: Dict[str, Any], network: PowerFlowAlgorithm
     total_loss = results.get('total_loss', 0.0)
 
     print("--- Power Flow Results ---")
-    print(f"Converged: {results.get('converged')}, iterations: {results.get('iterations')}")
     if V is None:
         print("No voltage solution provided.")
         return
