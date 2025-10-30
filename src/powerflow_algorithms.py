@@ -295,7 +295,198 @@ class PowerFlowAlgorithms:
         results.update(self._post_process(V))
         return results
 
+    def newton_raphson_ad(self, tol: float = 1e-8, max_iter: int = 500, ad_backend: str = "jax") -> Dict[str, Any]:
+        """Newton-Raphson using Automatic Differentiation (AD) to compute Jacobian. """
+        Y = self.calculate_admittance_matrix()
+        V, P_spec, Q_spec, pv_idx, pq_idx, slack_idx = self._prepare_vectors()
+        n = len(V)
 
+        non_slack = [i for i in range(n) if i != slack_idx]
+        # state vector x = [angles(non_slack), mags(pq_idx)]
+        def pack_state(angles, mags):
+            return np.concatenate([angles[non_slack], mags[pq_idx]])
+
+        def unpack_state(x):
+            ang = np.angle(V).copy()
+            mag = np.abs(V).copy()
+            na = len(non_slack)
+            ang_vals = x[:na]
+            mag_vals = x[na:]
+            for k, i in enumerate(non_slack):
+                ang[i] = ang_vals[k]
+            for k, i in enumerate(pq_idx):
+                mag[i] = mag_vals[k]
+            return ang, mag
+
+        # mismatch function using numpy (will be wrapped by AD backend as needed)
+        def mismatch_np(x):
+            ang, mag = unpack_state(x)
+            Vx = mag * np.exp(1j * ang)
+            P_calc = np.zeros(n)
+            Q_calc = np.zeros(n)
+            for i in range(n):
+                Vi = Vx[i]
+                for j in range(n):
+                    Vj = Vx[j]
+                    G = Y[i, j].real
+                    B = Y[i, j].imag
+                    adiff = np.angle(Vi) - np.angle(Vj)
+                    P_calc[i] += abs(Vi) * abs(Vj) * (G * np.cos(adiff) + B * np.sin(adiff))
+                    Q_calc[i] += abs(Vi) * abs(Vj) * (G * np.sin(adiff) - B * np.cos(adiff))
+            dP = P_spec - P_calc
+            dQ = Q_spec - Q_calc
+            mis_list = []
+            for i in non_slack:
+                mis_list.append(dP[i])
+            for i in pq_idx:
+                mis_list.append(dQ[i])
+            return np.array(mis_list, dtype=float)
+
+        # try jax, then autograd, otherwise finite-difference
+        have_jax = have_autograd = False
+        jac_func = None
+        if ad_backend == "jax":
+            try:
+                import jax
+                import jax.numpy as jnp
+                have_jax = True
+                # need a jax-compatible mismatch
+                def mismatch_jax(x):
+                    n_local = n
+                    ang = jnp.angle(V).copy()
+                    mag = jnp.abs(V).copy()
+                    na = len(non_slack)
+                    ang_vals = x[:na]
+                    mag_vals = x[na:]
+                    ang = ang.at[non_slack].set(ang_vals)
+                    mag = mag.at[pq_idx].set(mag_vals)
+                    Vx = mag * jnp.exp(1j * ang)
+                    P_calc = jnp.zeros(n_local)
+                    Q_calc = jnp.zeros(n_local)
+                    for i in range(n_local):
+                        Vi = Vx[i]
+                        for j in range(n_local):
+                            Vj = Vx[j]
+                            G = jnp.real(Y[i, j])
+                            B = jnp.imag(Y[i, j])
+                            adiff = jnp.angle(Vi) - jnp.angle(Vj)
+                            P_calc = P_calc.at[i].add(jnp.abs(Vi) * jnp.abs(Vj) * (G * jnp.cos(adiff) + B * jnp.sin(adiff)))
+                            Q_calc = Q_calc.at[i].add(jnp.abs(Vi) * jnp.abs(Vj) * (G * jnp.sin(adiff) - B * jnp.cos(adiff)))
+                    dP = jnp.array(P_spec) - P_calc
+                    dQ = jnp.array(Q_spec) - Q_calc
+                    out = []
+                    for i in non_slack:
+                        out.append(dP[i])
+                    for i in pq_idx:
+                        out.append(dQ[i])
+                    return jnp.stack(out)
+                jac_func = jax.jacobian(mismatch_jax)
+            except Exception:
+                have_jax = False
+
+        if jac_func is None and ad_backend == "autograd":
+            try:
+                from autograd import jacobian as ag_jacobian
+                import autograd.numpy as anp
+                have_autograd = True
+                def mismatch_ag(x):
+                    ang = anp.angle(V).copy()
+                    mag = anp.abs(V).copy()
+                    na = len(non_slack)
+                    ang_vals = x[:na]
+                    mag_vals = x[na:]
+                    for k, i in enumerate(non_slack):
+                        ang[i] = ang_vals[k]
+                    for k, i in enumerate(pq_idx):
+                        mag[i] = mag_vals[k]
+                    Vx = mag * anp.exp(1j * ang)
+                    P_calc = anp.zeros(n)
+                    Q_calc = anp.zeros(n)
+                    for i in range(n):
+                        Vi = Vx[i]
+                        for j in range(n):
+                            Vj = Vx[j]
+                            G = anp.real(Y[i, j])
+                            B = anp.imag(Y[i, j])
+                            adiff = anp.angle(Vi) - anp.angle(Vj)
+                            P_calc = P_calc.at[i].set(P_calc[i] + anp.abs(Vi) * anp.abs(Vj) * (G * anp.cos(adiff) + B * anp.sin(adiff)))
+                            Q_calc = Q_calc.at[i].set(Q_calc[i] + anp.abs(Vi) * anp.abs(Vj) * (G * anp.sin(adiff) - B * anp.cos(adiff)))
+                    dP = anp.array(P_spec) - P_calc
+                    dQ = anp.array(Q_spec) - Q_calc
+                    out = []
+                    for i in non_slack:
+                        out.append(dP[i])
+                    for i in pq_idx:
+                        out.append(dQ[i])
+                    return anp.array(out)
+                jac_func = ag_jacobian(mismatch_ag)
+            except Exception:
+                have_autograd = False
+
+        def approx_jacobian(f, x0, eps=1e-6):
+            f0 = f(x0)
+            m = f0.size
+            n_x = x0.size
+            J = np.zeros((m, n_x))
+            for k in range(n_x):
+                xp = x0.copy()
+                xp[k] += eps
+                fp = f(xp)
+                J[:, k] = (fp - f0) / eps
+            return J
+
+        # initial state vector
+        ang0 = np.angle(V)
+        mag0 = np.abs(V)
+        x0 = pack_state(ang0, mag0)
+
+        converged = False
+        for it in range(1, max_iter + 1):
+            mis = mismatch_np(x0)
+            if np.max(np.abs(mis)) < tol:
+                converged = True
+                break
+
+            # compute Jacobian
+            if have_jax and jac_func is not None:
+                import jax
+                J_ad = jac_func(jax.numpy.array(x0))
+                J = np.asarray(J_ad, dtype=float)
+            elif have_autograd and jac_func is not None:
+                J = np.asarray(jac_func(x0), dtype=float)
+            else:
+                J = approx_jacobian(mismatch_np, x0)
+
+            # solve for dx
+            try:
+                dx = np.linalg.solve(J, mis)
+            except np.linalg.LinAlgError:
+                dx, *_ = np.linalg.lstsq(J, mis, rcond=None)
+
+            # update state
+            na = len(non_slack)
+            for k, i in enumerate(non_slack):
+                ang0[i] = ang0[i] + dx[k]
+            for k, i in enumerate(pq_idx):
+                mag0[i] = mag0[i] + dx[na + k]
+
+            # pack back to x0 and update V for mismatch helper
+            x0 = pack_state(ang0, mag0)
+            for i in range(n):
+                V[i] = mag0[i] * np.exp(1j * ang0[i])
+        else:
+            converged = False
+
+        results = {'V': V, 'iterations': it, 'converged': converged}
+        try:
+            self._last_V = V.copy()
+        except Exception:
+            self._last_V = np.array(V, dtype=complex)
+        results.update(self._post_process(V))
+        return results
+
+    
+    
     def _post_process(self, V: np.ndarray) -> Dict[str, Any]:
         """Compute injections, line flows and system losses from voltage solution.
 

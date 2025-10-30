@@ -13,12 +13,15 @@ if __name__ == '__main__':
 
     pf = PowerFlowAlgorithms(parser.buses, parser.branches)
     
-    print('\nRunning Newton-Raphson')
-    res = pf.newton_raphson()
-    print_powerflow_results(res, pf)   
-
     print('\nRunning Gauss-Seidel')
     res = pf.gauss_seidel()
     print_powerflow_results(res, pf)
-    
+
+    print('\nRunning Newton-Raphson with Manual Initialization')
+    res = pf.newton_raphson()
+    print_powerflow_results(res, pf) 
+
+    print('\nRunning Newton-Raphson with Automatic Differentiation')
+    res = pf.newton_raphson()
+    print_powerflow_results(res, pf)
     
