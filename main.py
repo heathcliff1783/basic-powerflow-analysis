@@ -1,5 +1,18 @@
-from src.powerflow import Powerflow, Parser
+import os
+from src.powerflow_copy import CDFParser as Parser
+from src.powerflow_algorithms import PowerFlowAlgorithms, print_powerflow_results
+
 
 if __name__ == '__main__':
+    REPO_ROOT = os.path.abspath(os.path.dirname(__file__))
+    DATA_FILE = os.path.join(REPO_ROOT, 'data', 'ieee14cdf.txt')
+    
     parser = Parser()
-    parser.parse('data/ieee14cdf.txt')
+    print('Parsing', DATA_FILE)
+    parser.parse(DATA_FILE)
+
+    pf = PowerFlowAlgorithms(parser.buses, parser.branches)
+    
+    print('\nRunning Newton-Raphson')
+    res = pf.newton_raphson()
+    print_powerflow_results(res, pf)
