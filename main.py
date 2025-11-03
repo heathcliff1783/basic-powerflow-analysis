@@ -20,10 +20,14 @@ if __name__ == '__main__':
     res = pf.gauss_seidel()
     print_powerflow_results(res, pf)
 
-    print('\nRunning Newton-Raphson with Manual Initialization')
+    print('\nRunning Newton-Raphson with Manual Initialization and LU factorization')
     res = pf.newton_raphson()
     print_powerflow_results(res, pf) 
 
     print('\nRunning Newton-Raphson with Automatic Differentiation')
-    res = pf.newton_raphson()
+    res = pf.newton_raphson_ad()
+    print_powerflow_results(res, pf)
+    
+    print('\nRunning Newton-Raphson with Gmres Solver')
+    res = pf.newton_raphson_gmres()
     print_powerflow_results(res, pf)

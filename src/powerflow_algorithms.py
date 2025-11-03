@@ -439,6 +439,186 @@ class PowerFlowAlgorithms:
         results.update(self._post_process(V))
         return results
 
+    def newton_raphson_gmres(self, tol: float = 1e-8, max_iter: int = 500, gmres_tol: float = 1e-6, gmres_restart: int = None) -> Dict[str, Any]:
+        """Newton-Raphson where the linear solve J dx = mis uses GMRES if available.
+
+        Parameters:
+          tol: convergence tolerance for mismatch (max abs).
+          max_iter: maximum NR iterations.
+          gmres_tol: relative tolerance passed to GMRES (if available).
+          gmres_restart: restart parameter for GMRES (None -> default).
+        """
+        Y = self.calculate_admittance_matrix()
+        V, P_spec, Q_spec, pv_idx, pq_idx, slack_idx = self._prepare_vectors()
+        n = len(V)
+
+        # state indexing
+        non_slack = [i for i in range(n) if i != slack_idx]
+        na = len(non_slack)
+        angle_idx_map = {i: k for k, i in enumerate(non_slack)}
+        mag_idx_map = {i: k for k, i in enumerate(pq_idx)}
+
+        converged = False
+        iterations = 0
+        mis = None
+
+        # Try importing gmres
+        use_gmres = False
+        try:
+            from scipy.sparse.linalg import gmres, LinearOperator
+            use_gmres = True
+        except Exception:
+            use_gmres = False
+
+        for it in range(1, max_iter + 1):
+            # compute P_calc, Q_calc
+            P_calc = np.zeros(n)
+            Q_calc = np.zeros(n)
+            for i in range(n):
+                Vi = V[i]
+                for j in range(n):
+                    Vj = V[j]
+                    G = Y[i, j].real
+                    B = Y[i, j].imag
+                    angle_ij = np.angle(V[i]) - np.angle(V[j])
+                    P_calc[i] += np.abs(Vi) * np.abs(Vj) * (G * np.cos(angle_ij) + B * np.sin(angle_ij))
+                    Q_calc[i] += np.abs(Vi) * np.abs(Vj) * (G * np.sin(angle_ij) - B * np.cos(angle_ij))
+
+            dP = P_spec - P_calc
+            dQ = Q_spec - Q_calc
+
+            # build mismatch vector excluding slack and excluding Q for PV
+            mis_list = [dP[i] for i in non_slack] + [dQ[i] for i in pq_idx]
+            mis = np.array(mis_list, dtype=float)
+
+            if np.max(np.abs(mis)) < tol:
+                converged = True
+                iterations = it - 1  # zero-based if converged before any update
+                break
+
+            # build Jacobian dense
+            m = len(non_slack) + len(pq_idx)
+            J = np.zeros((m, m))
+
+            # helper idx
+            def idx_angle(i):
+                return angle_idx_map[i]
+            def idx_mag(i):
+                return len(non_slack) + mag_idx_map[i]
+
+            # fill J similar to newton_raphson implementation
+            for a_idx, i in enumerate(non_slack):
+                for b_idx, j in enumerate(non_slack):
+                    if i == j:
+                        s = 0.0
+                        for k in range(n):
+                            if k == i:
+                                continue
+                            Gik = Y[i, k].real
+                            Bik = Y[i, k].imag
+                            angle_ik = np.angle(V[i]) - np.angle(V[k])
+                            s += np.abs(V[i]) * np.abs(V[k]) * (Gik * np.sin(angle_ik) - Bik * np.cos(angle_ik))
+                        J[a_idx, b_idx] = -s
+                    else:
+                        Gij = Y[i, j].real
+                        Bij = Y[i, j].imag
+                        J[a_idx, b_idx] = np.abs(V[i]) * np.abs(V[j]) * (Gij * np.sin(np.angle(V[i]) - np.angle(V[j])) - Bij * np.cos(np.angle(V[i]) - np.angle(V[j])))
+
+            for a_idx, i in enumerate(non_slack):
+                for j in pq_idx:
+                    if i == j:
+                        s = 0.0
+                        for k in range(n):
+                            Gik = Y[i, k].real
+                            Bik = Y[i, k].imag
+                            angle_ik = np.angle(V[i]) - np.angle(V[k])
+                            s += np.abs(V[k]) * (Gik * np.cos(angle_ik) + Bik * np.sin(angle_ik))
+                        J[a_idx, idx_mag(j)] = s
+                    else:
+                        Gij = Y[i, j].real
+                        Bij = Y[i, j].imag
+                        J[a_idx, idx_mag(j)] = np.abs(V[i]) * (Gij * np.cos(np.angle(V[i]) - np.angle(V[j])) + Bij * np.sin(np.angle(V[i]) - np.angle(V[j])))
+
+            for a_i, i in enumerate(pq_idx):
+                row = len(non_slack) + a_i
+                for b_j, j in enumerate(non_slack):
+                    if i == j:
+                        s = 0.0
+                        for k in range(n):
+                            if k == i:
+                                continue
+                            Gik = Y[i, k].real
+                            Bik = Y[i, k].imag
+                            angle_ik = np.angle(V[i]) - np.angle(V[k])
+                            s += np.abs(V[i]) * np.abs(V[k]) * (Gik * np.cos(angle_ik) + Bik * np.sin(angle_ik))
+                        J[row, b_j] = s
+                    else:
+                        Gij = Y[i, j].real
+                        Bij = Y[i, j].imag
+                        J[row, b_j] = -np.abs(V[i]) * np.abs(V[j]) * (Gij * np.cos(np.angle(V[i]) - np.angle(V[j])) + Bij * np.sin(np.angle(V[i]) - np.angle(V[j])))
+
+                for j in pq_idx:
+                    col = len(non_slack) + mag_idx_map[j]
+                    if i == j:
+                        s = 0.0
+                        for k in range(n):
+                            Gik = Y[i, k].real
+                            Bik = Y[i, k].imag
+                            angle_ik = np.angle(V[i]) - np.angle(V[k])
+                            s += np.abs(V[k]) * (Gik * np.sin(angle_ik) - Bik * np.cos(angle_ik))
+                        J[row, col] = -s - 2 * np.abs(V[i]) * Y[i, i].imag
+                    else:
+                        Gij = Y[i, j].real
+                        Bij = Y[i, j].imag
+                        J[row, col] = np.abs(V[i]) * (Gij * np.sin(np.angle(V[i]) - np.angle(V[j])) - Bij * np.cos(np.angle(V[i]) - np.angle(V[j])))
+
+            # solve linear system J dx = mis using gmres if available, else dense solver
+            dx = None
+            solved_with_gmres = False
+            if use_gmres:
+                try:
+                    # wrap dense J as LinearOperator to avoid sparse conversion
+                    from scipy.sparse.linalg import LinearOperator, gmres
+                    def matvec(x): return J.dot(x)
+                    Aop = LinearOperator((m, m), matvec=matvec)
+                    dx, info = gmres(Aop, mis, tol=gmres_tol, restart=gmres_restart)
+                    if info == 0:
+                        solved_with_gmres = True
+                    else:
+                        # gmres failed to converge; fall back
+                        solved_with_gmres = False
+                except Exception:
+                    solved_with_gmres = False
+
+            if not solved_with_gmres:
+                # fallback to direct solve or lstsq
+                try:
+                    dx = np.linalg.solve(J, mis)
+                except np.linalg.LinAlgError:
+                    dx, *_ = np.linalg.lstsq(J, mis, rcond=None)
+
+            # apply updates
+            for k, i in enumerate(non_slack):
+                V[i] = np.abs(V[i]) * np.exp(1j * (np.angle(V[i]) + dx[k]))
+            for k, i in enumerate(pq_idx):
+                V[i] = (np.abs(V[i]) + dx[len(non_slack) + k]) * np.exp(1j * np.angle(V[i]))
+
+            # recompute mismatch to check convergence for next iteration
+            # compute P_calc/Q_calc again implicitly by next loop iteration, but test current mis
+            iterations = it
+            if np.max(np.abs(mis)) < tol:
+                converged = True
+                break
+
+        # end iterations
+        results = {'V': V, 'iterations': int(iterations), 'converged': bool(converged)}
+        try:
+            self._last_V = V.copy()
+        except Exception:
+            self._last_V = np.array(V, dtype=complex)
+        results.update(self._post_process(V))
+        return results
+
     def print_ybus(self, precision: int = 6) -> None:
         """Print Ybus with per-row bus labels.
 
