@@ -31,3 +31,8 @@ if __name__ == '__main__':
     print('\nRunning Newton-Raphson with Gmres Solver')
     res = pf.newton_raphson_gmres()
     print_powerflow_results(res, pf)
+    
+    print('\nRunning Newton-Raphson with Sparse Matrix without Ordering Scheme')
+    res = pf.newton_raphson_sparsematrix_withorderingscheme()
+    print_powerflow_results(res, pf)
+    

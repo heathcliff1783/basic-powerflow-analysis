@@ -333,7 +333,7 @@ class PowerFlowAlgorithms:
 
     def newton_raphson_ad(self, tol: float = 1e-8, max_iter: int = 500) -> Dict[str, Any]:
         """Newton-Raphson using autograd to compute Jacobian. """
-        # 使用 autograd，仅此一种后端（假定已安装）
+        # 使用 autograd 计算雅可比矩阵
         from autograd import jacobian as ag_jacobian
         import autograd.numpy as anp
 
@@ -611,6 +611,166 @@ class PowerFlowAlgorithms:
                 break
 
         # end iterations
+        results = {'V': V, 'iterations': int(iterations), 'converged': bool(converged)}
+        try:
+            self._last_V = V.copy()
+        except Exception:
+            self._last_V = np.array(V, dtype=complex)
+        results.update(self._post_process(V))
+        return results
+
+    def newton_raphson_sparsematrix_withorderingscheme(self, tol: float = 1e-8, max_iter: int = 500, lu_permc: str = 'MMD_AT_PLUS_A') -> Dict[str, Any]:
+        """Newton-Raphson using sparse Jacobian and LU factorization with ordering scheme.应用近似最小度Approximate Minimum Degree排序
+        Parameters:
+          tol: mismatch convergence tolerance.
+          max_iter: maximum NR iterations.
+          lu_permc: permutation specification passed to scipy.sparse.linalg.splu (e.g. 'MMD_AT_PLUS_A', 'NATURAL').
+        """
+        Y = self.calculate_admittance_matrix()
+        V, P_spec, Q_spec, pv_idx, pq_idx, slack_idx = self._prepare_vectors()
+        n = len(V)
+
+        non_slack = [i for i in range(n) if i != slack_idx]
+        na = len(non_slack)
+        angle_idx_map = {i: k for k, i in enumerate(non_slack)}
+        mag_idx_map = {i: k for k, i in enumerate(pq_idx)}
+
+        converged = False
+        iterations = 0
+
+        # precompute helpers
+        for it in range(1, max_iter + 1):
+            # compute P_calc, Q_calc
+            P_calc = np.zeros(n)
+            Q_calc = np.zeros(n)
+            absV = np.abs(V)
+            ang = np.angle(V)
+            for i in range(n):
+                for j in range(n):
+                    G = Y[i, j].real
+                    B = Y[i, j].imag
+                    theta = ang[i] - ang[j]
+                    P_calc[i] += absV[i] * absV[j] * (G * np.cos(theta) + B * np.sin(theta))
+                    Q_calc[i] += absV[i] * absV[j] * (G * np.sin(theta) - B * np.cos(theta))
+
+            dP = P_spec - P_calc
+            dQ = Q_spec - Q_calc
+
+            # mismatch vector (exclude slack, exclude Q for PV)
+            mis_list = [dP[i] for i in non_slack] + [dQ[i] for i in pq_idx]
+            mis = np.array(mis_list, dtype=float)
+            if np.max(np.abs(mis)) < tol:
+                converged = True
+                iterations = it - 1
+                break
+
+            # Build sparse Jacobian in COO lists
+            rows = []
+            cols = []
+            data = []
+            m = len(non_slack) + len(pq_idx)
+
+            # helper to push entries
+            def add_entry(r, c, val):
+                rows.append(r); cols.append(c); data.append(val)
+
+            # dP/dtheta block (angle vs angle)
+            for a_idx, i in enumerate(non_slack):
+                for b_idx, j in enumerate(non_slack):
+                    if i == j:
+                        s = 0.0
+                        for k in range(n):
+                            if k == i:
+                                continue
+                            Gik = Y[i, k].real
+                            Bik = Y[i, k].imag
+                            theta_ik = ang[i] - ang[k]
+                            s += absV[i] * absV[k] * (Gik * np.sin(theta_ik) - Bik * np.cos(theta_ik))
+                        add_entry(a_idx, b_idx, -s)
+                    else:
+                        Gij = Y[i, j].real; Bij = Y[i, j].imag
+                        val = absV[i] * absV[j] * (Gij * np.sin(ang[i] - ang[j]) - Bij * np.cos(ang[i] - ang[j]))
+                        add_entry(a_idx, b_idx, val)
+
+            # dP/dV block (angle rows vs mag cols)
+            for a_idx, i in enumerate(non_slack):
+                for j in pq_idx:
+                    col = na + mag_idx_map[j]
+                    if i == j:
+                        s = 0.0
+                        for k in range(n):
+                            Gik = Y[i, k].real; Bik = Y[i, k].imag
+                            theta_ik = ang[i] - ang[k]
+                            s += absV[k] * (Gik * np.cos(theta_ik) + Bik * np.sin(theta_ik))
+                        add_entry(a_idx, col, s)
+                    else:
+                        Gij = Y[i, j].real; Bij = Y[i, j].imag
+                        add_entry(a_idx, col, absV[i] * (Gij * np.cos(ang[i] - ang[j]) + Bij * np.sin(ang[i] - ang[j])))
+
+            # dQ/dtheta and dQ/dV blocks
+            for a_i, i in enumerate(pq_idx):
+                row = na + a_i
+                for b_j, j in enumerate(non_slack):
+                    if i == j:
+                        s = 0.0
+                        for k in range(n):
+                            if k == i:
+                                continue
+                            Gik = Y[i, k].real; Bik = Y[i, k].imag
+                            theta_ik = ang[i] - ang[k]
+                            s += absV[i] * absV[k] * (Gik * np.cos(theta_ik) + Bik * np.sin(theta_ik))
+                        add_entry(row, b_j, s)
+                    else:
+                        Gij = Y[i, j].real; Bij = Y[i, j].imag
+                        add_entry(row, b_j, -absV[i] * absV[j] * (Gij * np.cos(ang[i] - ang[j]) + Bij * np.sin(ang[i] - ang[j])))
+
+                for j in pq_idx:
+                    col = na + mag_idx_map[j]
+                    if i == j:
+                        s = 0.0
+                        for k in range(n):
+                            Gik = Y[i, k].real; Bik = Y[i, k].imag
+                            theta_ik = ang[i] - ang[k]
+                            s += absV[k] * (Gik * np.sin(theta_ik) - Bik * np.cos(theta_ik))
+                        add_entry(row, col, -s - 2 * absV[i] * Y[i, i].imag)
+                    else:
+                        Gij = Y[i, j].real; Bij = Y[i, j].imag
+                        add_entry(row, col, absV[i] * (Gij * np.sin(ang[i] - ang[j]) - Bij * np.cos(ang[i] - ang[j])))
+
+            # assemble sparse matrix (prefer CSC for splu)
+            try:
+                from scipy.sparse import csc_matrix
+                from scipy.sparse.linalg import splu
+                Jcsc = csc_matrix((data, (rows, cols)), shape=(m, m))
+                # LU factorization with permutation scheme
+                lu = splu(Jcsc, permc_spec=lu_permc)
+                try:
+                  dx = lu.solve(mis)
+                except Exception:
+                  # fallback to numpy if solve fails
+                  dx = np.linalg.solve(Jcsc.toarray(), mis)
+            except Exception:
+                # scipy not available or factorization failed -> dense fallback
+                Jdense = np.zeros((m, m))
+                for r, c, v in zip(rows, cols, data):
+                    Jdense[r, c] += v
+                try:
+                    dx = np.linalg.solve(Jdense, mis)
+                except np.linalg.LinAlgError:
+                    dx, *_ = np.linalg.lstsq(Jdense, mis, rcond=None)
+
+            # apply updates: angles then magnitudes
+            for k, i in enumerate(non_slack):
+                V[i] = absV[i] * np.exp(1j * (ang[i] + dx[k]))
+            for k, i in enumerate(pq_idx):
+                V[i] = (absV[i] + dx[na + k]) * np.exp(1j * np.angle(V[i]))
+
+            iterations = it
+            # recompute mismatch next loop; use current mis for check
+            if np.max(np.abs(mis)) < tol:
+                converged = True
+                break
+
         results = {'V': V, 'iterations': int(iterations), 'converged': bool(converged)}
         try:
             self._last_V = V.copy()
