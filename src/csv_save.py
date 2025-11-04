@@ -25,7 +25,8 @@ import threading
 import datetime
 from typing import Optional
 
-_output_dir = os.path.join(os.path.dirname(__file__), 'output')
+_repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
+_output_dir = os.path.join(_repo_root, 'output')
 _default_csv = os.path.join(_output_dir, 'result.csv')
 
 _lock = threading.RLock()
