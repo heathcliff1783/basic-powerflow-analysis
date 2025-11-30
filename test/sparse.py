@@ -36,12 +36,15 @@ if __name__ == '__main__':
     pv_index, pq_index, ref_index, V, p_spec, q_spec = solver.prepare_case(case.bus, case.base_mva)
     Y = solver.build_ybus(case.bus, case.branch)
     J = solver.build_jacobian(Y, V, pv_index, pq_index)
-    mdo = solver.minimal_degree_ordering(J)
-    J = J.toarray()
-    J = J[np.ix_(mdo, mdo)]
-    print(mdo)
-    P, L, U = scipy.linalg.lu(J)
 
-    plot_matrix_nonzero('P', L + U)
-    # plot_matrix('Y', Y.toarray())
-    # plot_matrix('J', J.toarray())
+    # Before ordering
+    P, L, U = scipy.linalg.lu(J.toarray())
+    plot_matrix_nonzero('J Before Ordering', J.toarray())
+    plot_matrix_nonzero('LU Factors Before Ordering', L + U)
+
+    # After ordering
+    mdo, rmdo = solver.minimal_degree_ordering(J)
+    JO = J.toarray()[np.ix_(mdo, mdo)]
+    P, L, U = scipy.linalg.lu(JO)
+    plot_matrix_nonzero('J After Ordering', JO)
+    plot_matrix_nonzero('LU Factors After Ordering', L + U)

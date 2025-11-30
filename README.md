@@ -42,6 +42,7 @@ source .venv/bin/activate
 
 ```bash
 pip install -r requirements.txt
+pip install -e .
 ```
 
 4) 运行示例入口
@@ -54,6 +55,15 @@ python main.py
 
 - `output/result.csv` — 汇总或示例结果文件
 - `output/<timestamp>/*_result.csv` — 按运行时间保存的详细结果
+
+## 测试文件
+
+在 test 文件夹中，有一些测试代码，可修改其中的注释行实现不同基础功能：
+- plot_case: 运行潮流计算，并绘制不同算法的收敛图
+- plot_powerflow: 运行潮流计算，并绘制潮流可视化图
+- run_case: 运行潮流计算，并输出结果
+- simple_2bus: 一个简单的两节点网络，用于在开发过程中验证算法的正确性
+- sparse: 稀疏矩阵相关测试与绘图
 
 ## 备注
 

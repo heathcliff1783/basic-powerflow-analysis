@@ -31,9 +31,6 @@ if __name__ == '__main__':
     y_bus = solver.build_ybus(case.bus, case.branch)
     v, conv, iteration = solver.solve(case)
     print(conv, iteration)
-    print(np.abs(v))
-    print(np.angle(v))
-    print(conv, solver.plot_data['err'])
 
     # case.write('test.txt')
     case.print_result()

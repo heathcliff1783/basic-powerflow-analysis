@@ -25,7 +25,6 @@ class SparseAlgorithm(BaseAlgorithm):
             degrees[i] = A[i].nnz
             if degrees[i] > 0:
                 remaining.append(i)
-        print(A[0])
 
         while remaining:
             # Select the node with minimal degree.
@@ -47,4 +46,9 @@ class SparseAlgorithm(BaseAlgorithm):
                 if neighbor in remaining:
                     degrees[neighbor] -= 1
 
-        return order
+        # Create reverse order
+        reverse_order = [0 for i in range(len(order))]
+        for i, x in enumerate(order):
+            reverse_order[x] = i
+
+        return order, reverse_order

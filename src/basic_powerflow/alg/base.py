@@ -103,18 +103,10 @@ class BaseAlgorithm:
 
         return pv_index, pq_index, ref_index, v_init, p_spec, q_spec
 
-    def finish_powerflow(self, case: Case, Y: np.ndarray, S: np.ndarray, V: np.ndarray):
+    def finish_powerflow(self, case: Case, Y: np.ndarray, S_spec: np.ndarray, V: np.ndarray):
         total_loss = 0
 
-        for bus in case.bus:
-            bus_index = bus.number - 1
-
-            if bus.type == BusType.PV:
-                bus.v_deg = np.rad2deg(np.angle(V[bus_index]))
-            elif bus.type == BusType.PQ or bus.type == BusType.PQ_LIM:
-                bus.v_mag = np.abs(V[bus_index])
-                bus.v_deg = np.rad2deg(np.angle(V[bus_index]))
-
+        # Set Line Flow
         for branch in case.branch:
             from_index = branch.from_bus - 1
             to_index = branch.to_bus - 1
@@ -136,6 +128,23 @@ class BaseAlgorithm:
             branch.flow_out = s_out
 
             total_loss += loss
+
+        # Set V, P, Q
+        S = (Y @ V).conj() * V
+        for bus in case.bus:
+            bus_index = bus.number - 1
+
+            if bus.type == BusType.PV:
+                bus.v_deg = np.rad2deg(np.angle(V[bus_index]))
+                bus.gen_q = np.imag(S[bus_index] - S_spec[bus_index])
+            elif bus.type == BusType.PQ or bus.type == BusType.PQ_LIM:
+                bus.v_mag = np.abs(V[bus_index])
+                bus.v_deg = np.rad2deg(np.angle(V[bus_index]))
+                assert np.isclose(S[bus_index], S_spec[bus_index], atol=1e-6)
+            else: # REF
+                gen_s = S[bus_index] - S_spec[bus_index]
+                bus.gen_p = np.real(gen_s)
+                bus.gen_q = np.imag(gen_s)
 
         case.total_loss = total_loss
 
