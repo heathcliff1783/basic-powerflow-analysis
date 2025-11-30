@@ -19,8 +19,8 @@ if __name__ == '__main__':
     case = Case(path)
 
     # solver = GaussSeidel(tolerance=1e-6, max_iteration=2000)
-    # solver = NewtonRaphson(tolerance=1e-6, max_iteration=20)
-    solver = NewtonRaphsonSparse(tolerance=1e-6, max_iteration=20)
+    solver = NewtonRaphson(tolerance=1e-6, max_iteration=20)
+    # solver = NewtonRaphsonSparse(tolerance=1e-6, max_iteration=20)
     # solver = PQDecoupled(tolerance=1e-6, max_iteration=100)
     # solver = XBDecoupled(tolerance=1e-6, max_iteration=100)
     # solver = BXDecoupled(tolerance=1e-6, max_iteration=100)

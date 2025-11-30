@@ -15,7 +15,7 @@ def format_label(s: complex):
 
 if __name__ == '__main__':
     casefile = 'ieee14cdf.txt'
-    # casefile = 'ieee118cdf.txt'
+    # casefile = 'ieee118cdf.txt' # Use nx.DiGraph !
 
     solver = NewtonRaphson(tolerance=1e-6, max_iteration=100)
 

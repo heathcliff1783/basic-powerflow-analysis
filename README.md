@@ -12,13 +12,11 @@
 
 ## 项目结构
 
-- `main.py` — 项目入口示例，用于演示如何执行潮流分析并生成结果。
 - `requirements.txt` — Python 依赖列表。
 - `data/` — 输入数据文件（例如 `ieee14cdf.txt`、`ieee118cdf.txt`、`cdf.txt` ）。
-- `src/` — 源代码目录，包含潮流算法与辅助工具：
-  - `src/powerflow.py`、`src/powerflow_algorithms.py`、`src/powerflow_copy.py` — 潮流相关实现与示例
-  - `src/csv_save.py` — 结果保存为 CSV 的工具
-- `output/` — 运行结果输出目录（包含 `result.csv` 与按时间戳的子目录）
+- `src/basic_powerflow` — 源代码目录，包含潮流算法与辅助工具：
+  - `case.py` 用于加载、解析和输出数据集
+  - `alg/*.py` 各种迭代算法的实现：Gauss-Seidel 法、Newton-Raphson 法、稀疏矩阵的 Newton 法、Levenberg-Marquardt 法、PQ 解耦法、BX 快速解耦法、XB 快速解耦法
 
 ## 快速开始
 
@@ -38,7 +36,7 @@ python -m venv .venv
 source .venv/bin/activate
 ```
 
-3) 安装依赖
+3) 安装依赖，并将当前包加入到 pip 路径中
 
 ```bash
 pip install -r requirements.txt
@@ -48,15 +46,8 @@ pip install -e .
 4) 运行示例入口
 
 ```bash
-python main.py
+python test/<file>.py
 ```
-
-运行结束后，检查 `output/` 目录：
-
-- `output/result.csv` — 汇总或示例结果文件
-- `output/<timestamp>/*_result.csv` — 按运行时间保存的详细结果
-
-## 测试文件
 
 在 test 文件夹中，有一些测试代码，可修改其中的注释行实现不同基础功能：
 - plot_case: 运行潮流计算，并绘制不同算法的收敛图
@@ -67,7 +58,6 @@ python main.py
 
 ## 备注
 
-- 如果需使用特定数据集，请把文件放到 `data/` 并在 `main.py` 或对应脚本中指定路径。
 - 当前项目面向教学与实验，欢迎根据需要扩展算法与数据解析逻辑。
 
 ## 数据来源
