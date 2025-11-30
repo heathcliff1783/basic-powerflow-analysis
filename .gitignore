@@ -6,8 +6,10 @@
 /dist/
 
 __pycache__
+/src/*.egg-info
 
 #report
 /report/
 
 /output/
+
