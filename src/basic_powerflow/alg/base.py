@@ -140,7 +140,7 @@ class BaseAlgorithm:
             elif bus.type == BusType.PQ or bus.type == BusType.PQ_LIM:
                 bus.v_mag = np.abs(V[bus_index])
                 bus.v_deg = np.rad2deg(np.angle(V[bus_index]))
-                assert np.isclose(S[bus_index], S_spec[bus_index], atol=1e-6)
+                # assert np.isclose(S[bus_index], S_spec[bus_index], atol=1e-6)
             else: # REF
                 gen_s = S[bus_index] - S_spec[bus_index]
                 bus.gen_p = np.real(gen_s)

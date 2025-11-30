@@ -1,5 +1,6 @@
 import os
 import numpy as np
+import time
 
 from basic_powerflow.case import Case, Bus, Branch, BusType
 from basic_powerflow.alg.gauss import GaussSeidel
@@ -28,10 +29,14 @@ if __name__ == '__main__':
     #     c0=1e-4, c1=0.8, c2=0.95,
     #     alpha=0.1, alpha_min=1e-3, p1=10, p2=0.1
     # )
-    y_bus = solver.build_ybus(case.bus, case.branch)
+
+    begin = time.perf_counter()
     v, conv, iteration = solver.solve(case)
+    end = time.perf_counter()
+
     print(conv, iteration)
 
     # case.write('test.txt')
     case.print_result()
+    print(f'Time Usage: {end - begin} s')
 
