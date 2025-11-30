@@ -1,24 +1,26 @@
 import os
 import numpy as np
 import scipy
+import scipy.sparse as sp
+from scipy.sparse.linalg import splu
 import matplotlib.pyplot as plt
 
 from basic_powerflow.case import Case, Bus, Branch, BusType
 from basic_powerflow.alg.newton import NewtonRaphson
 from basic_powerflow.alg.newton_sparse import NewtonRaphsonSparse
 
-def plot_matrix_nonzero(title: str, matrix: np.ndarray):
-    # coo = matrix.tocoo()
-    # mask = np.zeros(matrix.shape, dtype=int)
-    # mask[coo.row, coo.col] = 1
-    mask = (np.abs(matrix) > 1e-10)
+def plot_matrix_nonzero(title: str, matrix: sp.csc_matrix):
+    coo = matrix.tocoo()
+    mask = np.zeros(matrix.shape, dtype=int)
+    mask[coo.row, coo.col] = 1
+    # mask = (np.abs(matrix) > 1e-10)
 
     plt.figure(figsize=(6, 6))
     plt.imshow(mask, cmap='binary', interpolation='nearest')
     # plt.colorbar(label='Zero / Non Zero')
     plt.title(title)
-    plt.xticks([0, len(matrix) - 1])
-    plt.yticks([0, len(matrix) - 1])
+    plt.xticks([0, matrix.shape[0] - 1])
+    plt.yticks([0, matrix.shape[0] - 1])
     plt.grid(which='both', color='gray', linestyle=':', linewidth=0.5)
     plt.show()
 
@@ -37,14 +39,14 @@ if __name__ == '__main__':
     Y = solver.build_ybus(case.bus, case.branch)
     J = solver.build_jacobian(Y, V, pv_index, pq_index)
 
-    # Before ordering
-    P, L, U = scipy.linalg.lu(J.toarray())
-    plot_matrix_nonzero('J Before Ordering', J.toarray())
-    plot_matrix_nonzero('LU Factors Before Ordering', L + U)
+    # # Before ordering
+    LU = splu(J, permc_spec='NATURAL')
+    plot_matrix_nonzero('J Before Ordering', J)
+    plot_matrix_nonzero('LU Factors Before Ordering', LU.L + LU.U)
 
     # After ordering
     mdo, rmdo = solver.minimal_degree_ordering(J)
-    JO = J.toarray()[np.ix_(mdo, mdo)]
-    P, L, U = scipy.linalg.lu(JO)
+    JO = J[mdo][:, mdo]
+    LU = splu(JO, permc_spec='NATURAL')
     plot_matrix_nonzero('J After Ordering', JO)
-    plot_matrix_nonzero('LU Factors After Ordering', L + U)
+    plot_matrix_nonzero('LU Factors After Ordering', LU.L + LU.U)

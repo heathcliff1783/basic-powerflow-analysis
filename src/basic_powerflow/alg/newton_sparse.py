@@ -1,6 +1,6 @@
 import numpy as np
 import scipy.sparse as sp
-from scipy.sparse.linalg import spsolve
+from scipy.sparse.linalg import spsolve, splu
 from typing import List
 
 from .base_sparse import SparseAlgorithm
@@ -27,9 +27,13 @@ class NewtonRaphsonSparse(SparseAlgorithm, NewtonRaphson):
             # Build J
             J = self.build_jacobian(Y, V, pv_index, pq_index)
 
+            mdo, rmdo = self.minimal_degree_ordering(J)
+            J_order = J[mdo][:, mdo]
+            LU = splu(J_order, permc_spec='NATURAL')
+
             # Step
             try:
-                dX = spsolve(J, -F)
+                dX = LU.solve(-F[mdo])[rmdo]
             except np.linalg.LinAlgError:
                 raise ValueError('|J| = 0!')
             V = self.build_v_from_dx(V, dX, pv_index, pq_index)
